@@ -19,7 +19,7 @@ import (
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/registry/rest"
 	"k8s.io/apiserver/pkg/storage"
-	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 )
 
 var _ rest.StandardStorage = &Store{}
@@ -121,10 +121,10 @@ type Store struct {
 }
 
 func (r *Store) lockKey(key types.NamespacedName) func() {
-    v, _ := r.KeyLocks.LoadOrStore(key, &sync.Mutex{})
-    mu := v.(*sync.Mutex)
-    mu.Lock()
-    return mu.Unlock
+	v, _ := r.KeyLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // CompleteWithOptions updates the store with the provided options and

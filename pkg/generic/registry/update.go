@@ -39,7 +39,7 @@ func (r *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 	}
 
 	unlock := r.lockKey(key)
-    defer unlock()
+	defer unlock()
 
 	qualifiedResource := r.qualifiedResourceFromContext(ctx)
 	creating := false

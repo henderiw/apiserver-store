@@ -60,7 +60,6 @@ type Config struct {
 	NewFunc       func() runtime.Object
 }
 
-
 // Storer defines the interface for a generic storage system.
 type UnstructuredStorer interface {
 	// Retrieve retrieves data for the given key from the storage
