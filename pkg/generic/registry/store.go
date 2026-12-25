@@ -19,7 +19,7 @@ import (
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/registry/rest"
 	"k8s.io/apiserver/pkg/storage"
-	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v7/fieldpath"
 )
 
 var _ rest.StandardStorage = &Store{}
@@ -117,14 +117,17 @@ type Store struct {
 
 	Storage storebackend.Storer[runtime.Object]
 
+	// KeyLocks serializes updates and deletes of the same object. Stores that share the
+	// Storage, such as the status subresource, must share it as well. CompleteWithOptions
+	// sets it if it is nil.
 	KeyLocks *sync.Map
 }
 
 func (r *Store) lockKey(key types.NamespacedName) func() {
-    v, _ := r.KeyLocks.LoadOrStore(key, &sync.Mutex{})
-    mu := v.(*sync.Mutex)
-    mu.Lock()
-    return mu.Unlock
+	v, _ := r.KeyLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // CompleteWithOptions updates the store with the provided options and
@@ -147,6 +150,9 @@ func (r *Store) CompleteWithOptions(options *generic.StoreOptions) error {
 	}
 	if r.TableConvertor == nil {
 		return fmt.Errorf("store for %s must set TableConvertor; rest.NewDefaultTableConvertor(e.DefaultQualifiedResource) can be used to output just name/creation time", r.DefaultQualifiedResource.String())
+	}
+	if r.KeyLocks == nil {
+		r.KeyLocks = &sync.Map{}
 	}
 	if r.Tracer == nil {
 		r.Tracer = otel.Tracer(r.DefaultQualifiedResource.Resource)

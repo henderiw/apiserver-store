@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"errors"
@@ -22,12 +23,12 @@ const (
 	qInsert   = "CALL insert_entry($1, $2, $3, $4, $5)"
 	qUpdate   = "CALL update_entry($1, $2, $3, $4, $5)"
 	qdelete   = "CALL delete_entry($1, $2, $3 ,$4)"
+
+	// uniqueKeyViolation is raised by insert_entry
+	uniqueKeyViolation = "U0001"
 )
 
-var (
-	errUnique_key_voilation = errors.New("unique key violation")
-	tableRegex              = regexp.MustCompile(`([A-Z])`)
-)
+var tableRegex = regexp.MustCompile(`([A-Z])`)
 
 //go:embed storedp/setup.sql
 var setup embed.FS
@@ -111,6 +112,9 @@ func (p *pgdb) retrieveData(key storebackend.Key, tx *sql.Tx) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to call retrieve data for resource: %s name: %s error %v", p.table, key.Name, err)
 	}
+	if data == nil {
+		return nil, storebackend.NewNotFoundError(key.String())
+	}
 	return data, nil
 }
 
@@ -132,17 +136,52 @@ func (p *pgdb) retrieveDataList(tx *sql.Tx) (*sql.Rows, error) {
 
 func (p *pgdb) insertEntry(key storebackend.Key, data []byte) error {
 	_, err := p.db.Exec(qInsert, p.schema, p.table, key.Namespace, key.Name, data)
-	if err != nil {
-		if pgErr, ok := err.(*pq.Error); ok {
-			switch pgErr.Code {
-			case "U0001":
-				return errUnique_key_voilation
-			default:
-				return pgErr
-			}
-		}
+	var pgErr *pq.Error
+	if errors.As(err, &pgErr) && pgErr.Code == uniqueKeyViolation {
+		return &storebackend.StorageError{Code: storebackend.ErrAlreadyExists, Key: key.String(), Cause: err}
 	}
-	return nil
+	return err
+}
+
+type entry struct {
+	key  storebackend.Key
+	data []byte
+}
+
+func (p *pgdb) tableName() string {
+	return pq.QuoteIdentifier(p.schema) + "." + pq.QuoteIdentifier(p.table)
+}
+
+// lockData returns the data of key and locks the row until the end of the transaction.
+func (p *pgdb) lockData(ctx context.Context, tx *sql.Tx, key storebackend.Key) ([]byte, error) {
+	var data []byte
+	err := tx.QueryRowContext(ctx,
+		"SELECT data FROM "+p.tableName()+" WHERE namespace = $1 AND name = $2 FOR UPDATE",
+		key.Namespace, key.Name).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, &storebackend.StorageError{Code: storebackend.ErrNotFound, Key: key.String(), Cause: err}
+	}
+	return data, err
+}
+
+// lockDataList returns all entries and locks them until the end of the transaction. The
+// order is fixed, so that concurrent calls do not deadlock.
+func (p *pgdb) lockDataList(ctx context.Context, tx *sql.Tx) ([]entry, error) {
+	rows, err := tx.QueryContext(ctx,
+		"SELECT namespace, name, data FROM "+p.tableName()+" ORDER BY namespace, name FOR UPDATE")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []entry
+	for rows.Next() {
+		var e entry
+		if err := rows.Scan(&e.key.Namespace, &e.key.Name, &e.data); err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
 }
 
 func (p *pgdb) updateOnConflict(key storebackend.Key, data []byte, tx *sql.Tx) error {

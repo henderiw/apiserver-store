@@ -70,7 +70,7 @@ func (r *badgerDB[T1]) Get(ctx context.Context, key storebackend.Key) (T1, error
 		b, err = item.ValueCopy(nil)
 		return err
 	}); err != nil {
-		return obj, err
+		return obj, storageError(key, err)
 	}
 	newObj := r.cfg.NewFunc()
 	decodeObj, _, err := r.cfg.Codec.Decode(b, nil, newObj)
@@ -123,10 +123,10 @@ func (r *badgerDB[T1]) List(ctx context.Context, visitorFunc func(context.Contex
 func (r *badgerDB[T1]) Create(ctx context.Context, key storebackend.Key, obj T1) error {
 	k := r.createKey(key)
 
-	if err := r.db.Update(func(txn *badger.Txn) error {
+	if err := r.update(ctx, func(txn *badger.Txn) error {
 		_, err := txn.Get(k)
 		if err == nil {
-			return fmt.Errorf("AlreadyExists")
+			return storebackend.NewAlreadyExistsError(key.String())
 		}
 		if !errors.Is(err, badger.ErrKeyNotFound) {
 			return err
@@ -188,9 +188,10 @@ func (r *badgerDB[T1]) Update(ctx context.Context, key storebackend.Key, obj T1)
 	return nil
 }
 
-// Update data in a concurrent way through a function
+// UpdateWithFn updates all entries in one transaction. updateFunc is called again when
+// the transaction conflicts with another one.
 func (r *badgerDB[T1]) UpdateWithFn(ctx context.Context, updateFunc func(ctx context.Context, key storebackend.Key, obj T1) T1) error {
-	return r.db.Update(func(txn *badger.Txn) error {
+	return r.update(ctx, func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		it := txn.NewIterator(opts)
 		defer it.Close()
@@ -236,15 +237,16 @@ func (r *badgerDB[T1]) UpdateWithFn(ctx context.Context, updateFunc func(ctx con
 	})
 }
 
-// Update data in a concurrent way through a function
+// UpdateWithKeyFn atomically updates an existing entry. updateFunc is called again, with
+// the latest object, when the transaction conflicts with another one.
 func (r *badgerDB[T1]) UpdateWithKeyFn(ctx context.Context, key storebackend.Key, updateFunc func(ctx context.Context, obj T1) T1) error {
 
-	return r.db.Update(func(txn *badger.Txn) error {
+	return r.update(ctx, func(txn *badger.Txn) error {
 		k := r.createKey(key)
 
 		item, err := txn.Get(k)
 		if err != nil {
-			return err
+			return storageError(key, err)
 		}
 		b, err := item.ValueCopy(nil)
 		if err != nil {
@@ -287,6 +289,28 @@ func (r *badgerDB[T1]) Delete(ctx context.Context, key storebackend.Key) error {
 	return r.db.Update(func(txn *badger.Txn) error {
 		return txn.Delete(r.createKey(key))
 	})
+}
+
+// update runs fn in a read-write transaction and retries it on a conflict with a
+// concurrent transaction.
+func (r *badgerDB[T1]) update(ctx context.Context, fn func(txn *badger.Txn) error) error {
+	for {
+		err := r.db.Update(fn)
+		if !errors.Is(err, badger.ErrConflict) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
+// storageError converts badger errors to storebackend errors.
+func storageError(key storebackend.Key, err error) error {
+	if errors.Is(err, badger.ErrKeyNotFound) {
+		return &storebackend.StorageError{Code: storebackend.ErrNotFound, Key: key.String(), Cause: err}
+	}
+	return err
 }
 
 func (r *badgerDB[T1]) createKey(key storebackend.Key) []byte {

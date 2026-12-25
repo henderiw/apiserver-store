@@ -18,7 +18,10 @@ package fileu
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"sync"
 
 	"github.com/henderiw/apiserver-store/pkg/storebackend"
 	"github.com/henderiw/logger/log"
@@ -36,8 +39,6 @@ func NewStore(cfg *storebackend.Config) (storebackend.UnstructuredStorer, error)
 	}
 	return &file{
 		grPrefix:    fmt.Sprintf("%s_%s", cfg.GroupResource.Group, cfg.GroupResource.Resource),
-		group:       cfg.GroupResource.Group,
-		resource:    cfg.GroupResource.Resource,
 		objRootPath: cfg.Prefix,
 		codec:       cfg.Codec,
 		newFunc:     cfg.NewFunc,
@@ -45,134 +46,109 @@ func NewStore(cfg *storebackend.Config) (storebackend.UnstructuredStorer, error)
 }
 
 type file struct {
+	m           sync.RWMutex
 	grPrefix    string
-	group       string
-	resource    string
 	objRootPath string
 	codec       runtime.Codec
 	newFunc     func() runtime.Object
 }
 
-// Get return the type
+// Get returns the entry
 func (r *file) Get(ctx context.Context, key storebackend.Key) (runtime.Unstructured, error) {
+	r.m.RLock()
+	defer r.m.RUnlock()
 	return r.readFile(ctx, key)
 }
 
+// List visits all entries. The visitor is called without holding the lock, so it can
+// use the store.
 func (r *file) List(ctx context.Context, visitorFunc func(ctx context.Context, key storebackend.Key, obj runtime.Unstructured)) error {
 	log := log.FromContext(ctx)
 
-	if err := r.visitDir(ctx, visitorFunc); err != nil {
+	entries, err := r.readAll(ctx)
+	if err != nil {
 		log.Error("cannot list visiting dir failed", "error", err.Error())
 		return err
+	}
+	if visitorFunc != nil {
+		for _, e := range entries {
+			visitorFunc(ctx, e.key, e.obj)
+		}
 	}
 	return nil
 }
 
+// UpdateWithFn updates all entries. updateFunc is called with the store locked, so it
+// must not use the store.
 func (r *file) UpdateWithFn(ctx context.Context, updateFunc func(ctx context.Context, key storebackend.Key, obj runtime.Unstructured) runtime.Unstructured) error {
-	// not implemented
+	if updateFunc == nil {
+		return nil
+	}
+	r.m.Lock()
+	defer r.m.Unlock()
+
+	entries, err := r.visitDir(ctx)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := r.writeFile(ctx, e.key, updateFunc(ctx, e.key, e.obj)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
+// UpdateWithKeyFn atomically updates an existing entry. updateFunc is called with the
+// store locked, so it must not use the store.
 func (r *file) UpdateWithKeyFn(ctx context.Context, key storebackend.Key, updateFunc func(ctx context.Context, obj runtime.Unstructured) runtime.Unstructured) error {
+	r.m.Lock()
+	defer r.m.Unlock()
+
 	obj, err := r.readFile(ctx, key)
 	if err != nil {
 		return err
 	}
-	if updateFunc != nil {
-		obj = updateFunc(ctx, obj)
-		return r.update(ctx, key, obj)
-	}
-	return nil
-}
-
-func (r *file) Create(ctx context.Context, key storebackend.Key, data runtime.Unstructured) error {
-	// if an error is returned the entry already exists
-	if _, err := r.Get(ctx, key); err == nil {
-		return fmt.Errorf("duplicate entry %v", key.String())
-	}
-	// update the store before calling the callback since the cb fn will use this data
-	if err := r.update(ctx, key, data); err != nil {
-		return err
-	}
-
-	// TODO notify watchers
-	return nil
-}
-
-// Upsert creates or updates the entry in the cache
-func (r *file) Update(ctx context.Context, key storebackend.Key, data runtime.Unstructured) error {
-	// update the cache before calling the callback since the cb fn will use this data
-	if err := r.update(ctx, key, data); err != nil {
-		return err
-	}
-
-	// // notify watchers based on the fact the data got modified or not
-	/*
-		if exists {
-			if !reflect.DeepEqual(oldd, data) {
-				// TODO watchers
-			}
-		} else {
-			// TODO watchers
-		}
-	*/
-	return nil
-}
-
-func (r *file) update(ctx context.Context, key storebackend.Key, newd runtime.Unstructured) error {
-	return r.writeFile(ctx, key, newd)
-}
-
-func (r *file) delete(ctx context.Context, key storebackend.Key) error {
-	return r.deleteFile(ctx, key)
-}
-
-// Delete deletes the entry in the cache
-func (r *file) Delete(ctx context.Context, key storebackend.Key) error {
-	// only if an exisitng object gets deleted we
-	// call the registered callbacks
-	//exists := true
-	if _, err := r.Get(ctx, key); err != nil {
+	if updateFunc == nil {
 		return nil
 	}
-	// if exists call the callback
-	//if exists {
-	// TODO watchers
-	//}
-	// delete the entry to ensure the cb uses the proper data
-	return r.delete(ctx, key)
+	return r.writeFile(ctx, key, updateFunc(ctx, obj))
 }
 
-/*
-func (r *file[T1]) Watch(ctx context.Context) (watch.Interface[T1], error) {
-	// lock is not required here
-	log := log.FromContext(ctx)
-	log.Info("watch file store")
-	if r.watchers.IsExhausted() {
-		return nil, fmt.Errorf("cannot allocate watcher, out of resources")
-	}
-	w := r.watchers.GetWatchContext()
+// Create adds the entry, and fails if it already exists
+func (r *file) Create(ctx context.Context, key storebackend.Key, data runtime.Unstructured) error {
+	r.m.Lock()
+	defer r.m.Unlock()
 
-	// On initial watch, send all the existing objects
-	items := map[store.Key]T1{}
-	r.List(ctx, func(ctx context.Context, key store.Key, obj T1) {
-		items[key] = obj
-	})
-	log.Info("watch list items", "len", len(items))
-	for _, obj := range items {
-		w.ResultCh <- watch.Event[T1]{
-			Type:   watch.Added,
-			Object: obj,
-		}
+	// Only look at the presence of the file: an entry that cannot be read must not be
+	// overwritten.
+	if _, err := os.Stat(r.filename(key)); err == nil {
+		return storebackend.NewAlreadyExistsError(key.String())
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	// this ensures the initial events from the list
-	// get processed first
-	log.Info("watcher add")
-	if err := r.watchers.Add(w); err != nil {
-		log.Info("cannot add watcher", "error", err.Error())
-		return nil, err
-	}
-	log.Info("watcher added")
-	return w, nil
+	return r.writeFile(ctx, key, data)
 }
-*/
+
+// Update creates or replaces the entry
+func (r *file) Update(ctx context.Context, key storebackend.Key, data runtime.Unstructured) error {
+	r.m.Lock()
+	defer r.m.Unlock()
+	return r.writeFile(ctx, key, data)
+}
+
+// Delete deletes the entry. Deleting an entry that does not exist is not an error.
+func (r *file) Delete(_ context.Context, key storebackend.Key) error {
+	r.m.Lock()
+	defer r.m.Unlock()
+	if err := os.Remove(r.filename(key)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (r *file) readAll(ctx context.Context) ([]entry, error) {
+	r.m.RLock()
+	defer r.m.RUnlock()
+	return r.visitDir(ctx)
+}

@@ -16,7 +16,10 @@ limitations under the License.
 
 package storebackend
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 const (
 	ErrNotFound int = iota + 1
@@ -26,22 +29,33 @@ const (
 )
 
 var errCodeToMessage = map[int]string{
-	ErrNotFound:      "NotFound",
-	ErrAlreadyExists: "AlreadyExists",
-	ErrInvalidObj:    "Invalid",
-	ErrTimeout:       "Timout",
+	ErrNotFound:      "not found",
+	ErrAlreadyExists: "already exists",
+	ErrInvalidObj:    "invalid",
+	ErrTimeout:       "timeout",
 }
 
 type StorageError struct {
 	Code               int
 	Key                string
 	AdditionalErrorMsg string
+	// Cause is the error of the underlying storage, if any.
+	Cause error
 }
 
 func (r *StorageError) Error() string {
-	return fmt.Sprintf("StorageError: %s, Code: %d, Key: %s, AdditionalErrorMsg: %s",
-		errCodeToMessage[r.Code], r.Code, r.Key, r.AdditionalErrorMsg)
+	msg := fmt.Sprintf("%s, key: %s", errCodeToMessage[r.Code], r.Key)
+	if r.AdditionalErrorMsg != "" {
+		msg += ", " + r.AdditionalErrorMsg
+	}
+	if r.Cause != nil {
+		msg += ": " + r.Cause.Error()
+	}
+	return msg
 }
+
+// Unwrap returns the error of the underlying storage.
+func (r *StorageError) Unwrap() error { return r.Cause }
 
 func NewNotFoundError(key string) *StorageError {
 	return &StorageError{
@@ -86,11 +100,6 @@ func IsInvalidObj(err error) bool {
 }
 
 func isErrCode(err error, code int) bool {
-	if err == nil {
-		return false
-	}
-	if e, ok := err.(*StorageError); ok {
-		return e.Code == code
-	}
-	return false
+	var e *StorageError
+	return errors.As(err, &e) && e.Code == code
 }

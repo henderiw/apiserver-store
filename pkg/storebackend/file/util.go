@@ -19,6 +19,7 @@ package file
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/henderiw/apiserver-store/pkg/storebackend"
+	"github.com/henderiw/apiserver-store/pkg/storebackend/internal/atomicfile"
 	"github.com/henderiw/logger/log"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,6 +44,9 @@ func (r *file[T1]) readFile(ctx context.Context, key storebackend.Key) (T1, erro
 	log := log.FromContext(ctx)
 	var obj T1
 	content, err := os.ReadFile(filepath.Clean(r.filename(key)))
+	if errors.Is(err, os.ErrNotExist) {
+		return obj, &storebackend.StorageError{Code: storebackend.ErrNotFound, Key: key.String(), Cause: err}
+	}
 	if err != nil {
 		return obj, err
 	}
@@ -83,15 +88,18 @@ func (r *file[T1]) writeFile(ctx context.Context, key storebackend.Key, obj T1) 
 	if err := ensureDir(filepath.Dir(r.filename(key))); err != nil {
 		return err
 	}
-	return os.WriteFile(r.filename(key), buf.Bytes(), 0644)
+	return atomicfile.Write(r.filename(key), buf.Bytes(), 0644)
 }
 
-func (r *file[T1]) deleteFile(_ context.Context, key storebackend.Key) error {
-	return os.Remove(r.filename(key))
+type entry[T1 any] struct {
+	key storebackend.Key
+	obj T1
 }
 
-func (r *file[T1]) visitDir(ctx context.Context, visitorFunc func(ctx context.Context, key storebackend.Key, obj T1)) error {
-	return filepath.Walk(r.objRootPath, func(path string, info os.FileInfo, err error) error {
+// visitDir reads all entries. The lock must be held.
+func (r *file[T1]) visitDir(ctx context.Context) ([]entry[T1], error) {
+	var entries []entry[T1]
+	err := filepath.Walk(r.objRootPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -106,9 +114,8 @@ func (r *file[T1]) visitDir(ctx context.Context, visitorFunc func(ctx context.Co
 		// next step is find the key (namespace and name)
 		name := strings.TrimSuffix(filepath.Base(path), ".json")
 		namespace := ""
-		pathSplit := strings.Split(path, "/")
-		if len(pathSplit) > (len(strings.Split(r.objRootPath, "/")) + 1) {
-			namespace = pathSplit[len(pathSplit)-2]
+		if dir := filepath.Dir(path); dir != filepath.Clean(r.objRootPath) {
+			namespace = filepath.Base(dir)
 		}
 		key := storebackend.KeyFromNSN(types.NamespacedName{
 			Name:      name,
@@ -119,12 +126,10 @@ func (r *file[T1]) visitDir(ctx context.Context, visitorFunc func(ctx context.Co
 		if err != nil {
 			return err
 		}
-		if visitorFunc != nil {
-			visitorFunc(ctx, key, newObj)
-		}
-
+		entries = append(entries, entry[T1]{key: key, obj: newObj})
 		return nil
 	})
+	return entries, err
 }
 
 func exists(filepath string) bool {

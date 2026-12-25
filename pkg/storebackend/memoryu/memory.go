@@ -18,7 +18,6 @@ package memoryu
 
 import (
 	"context"
-	"fmt"
 	"sync"
 
 	"github.com/henderiw/apiserver-store/pkg/storebackend"
@@ -48,19 +47,25 @@ func (r *mem) Get(ctx context.Context, key storebackend.Key) (runtime.Unstructur
 
 	x, ok := r.db[key]
 	if !ok {
-		return nil, fmt.Errorf("%s, nsn: %s", NotFound, key.String())
+		return nil, storebackend.NewNotFoundError(key.String())
 	}
 	return x, nil
 }
 
 func (r *mem) List(ctx context.Context, visitorFunc func(ctx context.Context, key storebackend.Key, obj runtime.Unstructured)) error {
+	if visitorFunc == nil {
+		return nil
+	}
+	// Visit a snapshot without holding the lock, so that the visitor can use the store.
 	r.m.RLock()
-	defer r.m.RUnlock()
-
+	snapshot := make(map[storebackend.Key]runtime.Unstructured, len(r.db))
 	for key, obj := range r.db {
-		if visitorFunc != nil {
-			visitorFunc(ctx, key, obj)
-		}
+		snapshot[key] = obj
+	}
+	r.m.RUnlock()
+
+	for key, obj := range snapshot {
+		visitorFunc(ctx, key, obj)
 	}
 	return nil
 }
@@ -77,56 +82,46 @@ func (r *mem) UpdateWithFn(ctx context.Context, updateFunc func(ctx context.Cont
 	return nil
 }
 
+// UpdateWithKeyFn atomically updates an existing entry. updateFunc is called with the
+// store locked, so it must not use the store.
 func (r *mem) UpdateWithKeyFn(ctx context.Context, key storebackend.Key, updateFunc func(ctx context.Context, obj runtime.Unstructured) runtime.Unstructured) error {
 	r.m.Lock()
 	defer r.m.Unlock()
 
-	obj := r.db[key]
+	obj, ok := r.db[key]
+	if !ok {
+		return storebackend.NewNotFoundError(key.String())
+	}
 	if updateFunc != nil {
 		r.db[key] = updateFunc(ctx, obj)
 	}
 	return nil
 }
 
-func (r *mem) Create(ctx context.Context, key storebackend.Key, data runtime.Unstructured) error {
-	// if an error is returned the entry already exists
-	if _, err := r.Get(ctx, key); err == nil {
-		return fmt.Errorf("duplicate entry %v", key.String())
-	}
-	// update the cache before calling the callback since the cb fn will use this data
-	r.update(ctx, key, data)
-
-	// notify watchers
-	return nil
-}
-
-// Update creates or updates the entry in the cache
-func (r *mem) Update(ctx context.Context, key storebackend.Key, data runtime.Unstructured) error {
-	// update the cache before calling the callback since the cb fn will use this data
-	r.update(ctx, key, data)
-	return nil
-}
-
-func (r *mem) update(_ context.Context, key storebackend.Key, newd runtime.Unstructured) {
+// Create adds the entry, and fails if it already exists
+func (r *mem) Create(_ context.Context, key storebackend.Key, data runtime.Unstructured) error {
 	r.m.Lock()
 	defer r.m.Unlock()
-	r.db[key] = newd
+
+	if _, ok := r.db[key]; ok {
+		return storebackend.NewAlreadyExistsError(key.String())
+	}
+	r.db[key] = data
+	return nil
 }
 
-func (r *mem) delete(_ context.Context, key storebackend.Key) {
+// Update creates or replaces the entry
+func (r *mem) Update(_ context.Context, key storebackend.Key, data runtime.Unstructured) error {
+	r.m.Lock()
+	defer r.m.Unlock()
+	r.db[key] = data
+	return nil
+}
+
+// Delete deletes the entry. Deleting an entry that does not exist is not an error.
+func (r *mem) Delete(_ context.Context, key storebackend.Key) error {
 	r.m.Lock()
 	defer r.m.Unlock()
 	delete(r.db, key)
-}
-
-// Delete deletes the entry in the cache
-func (r *mem) Delete(ctx context.Context, key storebackend.Key) error {
-	// only if an exisitng object gets deleted we
-	// call the registered callbacks
-	if _, err := r.Get(ctx, key); err != nil {
-		return nil
-	}
-	// delete the entry to ensure the cb uses the proper data
-	r.delete(ctx, key)
 	return nil
 }

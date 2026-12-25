@@ -36,7 +36,7 @@ func OpenDB(ctx context.Context, host string, port string, user string,
 
 	db, err := sql.Open("postgres", psqlInfo)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("failed to open the database: %w", err)
 	}
 
 	// Apply all options

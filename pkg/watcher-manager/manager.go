@@ -48,7 +48,17 @@ type watcherManager struct {
 	sem      *semaphore.Weighted
 	watchers *watchers
 	watchCh  chan watch.Event
-	cancel   context.CancelFunc
+
+	m      sync.Mutex // protects cancel
+	cancel context.CancelFunc
+}
+
+// remove removes the watcher and frees its slot. Add and Start can both find that a
+// watcher is done, but the slot must be freed only once.
+func (r *watcherManager) remove(w *watcher) {
+	if r.watchers.del(w.key) {
+		r.sem.Release(1)
+	}
 }
 
 func (r *watcherManager) WatchChan() chan watch.Event {
@@ -61,8 +71,7 @@ func (r *watcherManager) Add(ctx context.Context, options *metainternalversion.L
 	// see if we have to clean done watcher
 	for _, w := range r.watchers.list() {
 		if err := w.isDone(); err != nil {
-			r.watchers.del(w.key)
-			r.sem.Release(1)
+			r.remove(w)
 		}
 	}
 
@@ -90,7 +99,12 @@ func (r *watcherManager) Add(ctx context.Context, options *metainternalversion.L
 // The events are send via callback fn in a concurrent waitGroup to handle concurrent operation
 // when an error or the callback signals the delete
 func (r *watcherManager) Start(ctx context.Context) {
-	ctx, r.cancel = context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	r.m.Lock()
+	r.cancel = cancel
+	r.m.Unlock()
+
 	log := log.FromContext(ctx)
 	for {
 		select {
@@ -107,16 +121,14 @@ func (r *watcherManager) Start(ctx context.Context) {
 					defer wg.Done()
 					if err := w.isDone(); err != nil {
 						log.Debug("stopping watcher due to error", "key", w.key)
-						r.watchers.del(w.key)
-						r.sem.Release(1)
+						r.remove(w)
 						return
 					}
 
 					// the callback deals with filtering
 					if keepGoing := w.callback.OnChange(event.Type, event.Object); !keepGoing {
 						log.Debug("stopping watcher due to !keepGoing", "key", w.key)
-						r.watchers.del(w.key)
-						r.sem.Release(1)
+						r.remove(w)
 						return
 					}
 					log.Debug("watch callback done", "key", w.key)
@@ -130,6 +142,8 @@ func (r *watcherManager) Start(ctx context.Context) {
 }
 
 func (r *watcherManager) Stop() {
+	r.m.Lock()
+	defer r.m.Unlock()
 	if r.cancel != nil {
 		r.cancel()
 	}
