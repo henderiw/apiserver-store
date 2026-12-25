@@ -18,7 +18,6 @@ package memory
 
 import (
 	"context"
-	"fmt"
 	"sync"
 
 	"github.com/henderiw/apiserver-store/pkg/storebackend"
@@ -36,9 +35,8 @@ func NewStore[T1 any]() storebackend.Storer[T1] {
 }
 
 type mem[T1 any] struct {
-	m        sync.RWMutex
-	db       map[storebackend.Key]T1
-	keyLocks sync.Map
+	m  sync.RWMutex
+	db map[storebackend.Key]T1
 }
 
 // Get return the type
@@ -48,19 +46,25 @@ func (r *mem[T1]) Get(ctx context.Context, key storebackend.Key) (T1, error) {
 
 	x, ok := r.db[key]
 	if !ok {
-		return *new(T1), fmt.Errorf("%s, nsn: %s", NotFound, key.String())
+		return *new(T1), storebackend.NewNotFoundError(key.String())
 	}
 	return x, nil
 }
 
 func (r *mem[T1]) List(ctx context.Context, visitorFunc func(ctx context.Context, key storebackend.Key, obj T1)) error {
+	if visitorFunc == nil {
+		return nil
+	}
+	// Visit a snapshot without holding the lock, so that the visitor can use the store.
 	r.m.RLock()
-	defer r.m.RUnlock()
-
+	snapshot := make(map[storebackend.Key]T1, len(r.db))
 	for key, obj := range r.db {
-		if visitorFunc != nil {
-			visitorFunc(ctx, key, obj)
-		}
+		snapshot[key] = obj
+	}
+	r.m.RUnlock()
+
+	for key, obj := range snapshot {
+		visitorFunc(ctx, key, obj)
 	}
 	return nil
 }
@@ -77,20 +81,15 @@ func (r *mem[T1]) UpdateWithFn(ctx context.Context, updateFunc func(ctx context.
 	return nil
 }
 
+// UpdateWithKeyFn atomically updates an existing entry. updateFunc is called with the
+// store locked, so it must not use the store.
 func (r *mem[T1]) UpdateWithKeyFn(ctx context.Context, key storebackend.Key, updateFunc func(ctx context.Context, obj T1) T1) error {
-	// Get or create a per-key mutex
-	lockIface, _ := r.keyLocks.LoadOrStore(key, &sync.Mutex{})
-	lock := lockIface.(*sync.Mutex)
-
-	lock.Lock()
-	defer lock.Unlock()
-
 	r.m.Lock()
 	defer r.m.Unlock()
 
 	obj, ok := r.db[key]
 	if !ok {
-		return fmt.Errorf("key not found: %s", key.String())
+		return storebackend.NewNotFoundError(key.String())
 	}
 	if updateFunc != nil {
 		r.db[key] = updateFunc(ctx, obj)
@@ -98,96 +97,35 @@ func (r *mem[T1]) UpdateWithKeyFn(ctx context.Context, key storebackend.Key, upd
 	return nil
 }
 
-func (r *mem[T1]) Create(ctx context.Context, key storebackend.Key, data T1) error {
-	// if an error is returned the entry already exists
-	if _, err := r.Get(ctx, key); err == nil {
-		return fmt.Errorf("duplicate entry %v", key.String())
-	}
-	// update the cache before calling the callback since the cb fn will use this data
-	r.update(ctx, key, data)
-	// notify watchers
-	return nil
-}
-
-// Apply data with the given key in the storage
-func (r *mem[T1]) Apply(ctx context.Context, key storebackend.Key, obj T1) error {
-	r.update(ctx, key, obj)
-	return nil
-}
-
-// Update creates or updates the entry in the cache
-func (r *mem[T1]) Update(ctx context.Context, key storebackend.Key, data T1) error {
-
-	// update the cache before calling the callback since the cb fn will use this data
-	r.update(ctx, key, data)
-	r.keyLocks.LoadOrStore(key, &sync.Mutex{})
-	return nil
-}
-
-func (r *mem[T1]) update(_ context.Context, key storebackend.Key, newd T1) {
+// Create adds the entry, and fails if it already exists
+func (r *mem[T1]) Create(_ context.Context, key storebackend.Key, data T1) error {
 	r.m.Lock()
 	defer r.m.Unlock()
-	r.db[key] = newd
+
+	if _, ok := r.db[key]; ok {
+		return storebackend.NewAlreadyExistsError(key.String())
+	}
+	r.db[key] = data
+	return nil
 }
 
-func (r *mem[T1]) delete(_ context.Context, key storebackend.Key) {
+// Apply creates or replaces the entry
+func (r *mem[T1]) Apply(ctx context.Context, key storebackend.Key, data T1) error {
+	return r.Update(ctx, key, data)
+}
+
+// Update creates or replaces the entry
+func (r *mem[T1]) Update(_ context.Context, key storebackend.Key, data T1) error {
+	r.m.Lock()
+	defer r.m.Unlock()
+	r.db[key] = data
+	return nil
+}
+
+// Delete deletes the entry. Deleting an entry that does not exist is not an error.
+func (r *mem[T1]) Delete(_ context.Context, key storebackend.Key) error {
 	r.m.Lock()
 	defer r.m.Unlock()
 	delete(r.db, key)
-	r.keyLocks.Delete(key)
-}
-
-// Delete deletes the entry in the cache
-func (r *mem[T1]) Delete(ctx context.Context, key storebackend.Key) error {
-	// only if an exisitng object gets deleted we
-	// call the registered callbacks
-	//exists := true
-	if _, err := r.Get(ctx, key); err != nil {
-		return nil
-	}
-	// if exists call the callback
-	/*
-		if exists {
-			// notify watchers
-		}
-	*/
-	// delete the entry to ensure the cb uses the proper data
-	r.delete(ctx, key)
 	return nil
 }
-
-/*
-func (r *mem[T1]) Watch(ctx context.Context) (watch.Interface[T1], error) {
-	//r.m.Lock()
-	//defer r.m.Unlock()
-
-	log := log.FromContext(ctx)
-	log.Info("watch memory store")
-	if r.watchers.IsExhausted() {
-		return nil, fmt.Errorf("cannot allocate watcher, out of resources")
-	}
-	w := r.watchers.GetWatchContext()
-
-	// On initial watch, send all the existing objects
-	items := map[store.Key]T1{}
-	r.List(ctx, func(ctx context.Context, key store.Key, obj T1) {
-		items[key] = obj
-	})
-	log.Info("watch list items", "len", len(items))
-	for _, obj := range items {
-		w.ResultCh <- watch.Event[T1]{
-			Type:   watch.Added,
-			Object: obj,
-		}
-	}
-	// this ensures the initial events from the list
-	// get processed first
-	log.Info("watcher add")
-	if err := r.watchers.Add(w); err != nil {
-		log.Info("cannot add watcher", "error", err.Error())
-		return nil, err
-	}
-	log.Info("watcher added")
-	return w, nil
-}
-*/

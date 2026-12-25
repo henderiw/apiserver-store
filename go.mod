@@ -7,6 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/henderiw/logger v0.0.0-20230911123436-8655829b1abe
 	github.com/lib/pq v1.10.9
+	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	golang.org/x/sync v0.25.0

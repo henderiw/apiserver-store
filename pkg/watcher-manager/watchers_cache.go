@@ -35,10 +35,13 @@ func (r *watchers) add(key string, w *watcher) {
 	r.watchers[key] = w
 }
 
-func (r *watchers) del(key string) {
+// del removes the watcher and reports whether it was present.
+func (r *watchers) del(key string) bool {
 	r.m.Lock()
 	defer r.m.Unlock()
+	_, ok := r.watchers[key]
 	delete(r.watchers, key)
+	return ok
 }
 
 /*

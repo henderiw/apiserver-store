@@ -34,8 +34,8 @@ BEGIN
         )', schema_name, t_table_name);
 
         -- Construct the SQL statement to create the index on namespace and name
-        EXECUTE format('CREATE INDEX idx_%I_%I_namespace_name ON %I.%I (namespace, name)',
-            schema_name, t_table_name, schema_name, t_table_name);
+        EXECUTE format('CREATE INDEX %I ON %I.%I (namespace, name)',
+            format('idx_%s_%s_namespace_name', schema_name, t_table_name), schema_name, t_table_name);
 
         table_created := TRUE;  -- Table was created
     ELSE

@@ -117,6 +117,9 @@ type Store struct {
 
 	Storage storebackend.Storer[runtime.Object]
 
+	// KeyLocks serializes updates and deletes of the same object. Stores that share the
+	// Storage, such as the status subresource, must share it as well. CompleteWithOptions
+	// sets it if it is nil.
 	KeyLocks *sync.Map
 }
 
@@ -147,6 +150,9 @@ func (r *Store) CompleteWithOptions(options *generic.StoreOptions) error {
 	}
 	if r.TableConvertor == nil {
 		return fmt.Errorf("store for %s must set TableConvertor; rest.NewDefaultTableConvertor(e.DefaultQualifiedResource) can be used to output just name/creation time", r.DefaultQualifiedResource.String())
+	}
+	if r.KeyLocks == nil {
+		r.KeyLocks = &sync.Map{}
 	}
 	if r.Tracer == nil {
 		r.Tracer = otel.Tracer(r.DefaultQualifiedResource.Resource)

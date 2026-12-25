@@ -18,29 +18,36 @@ package fileu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/henderiw/apiserver-store/pkg/storebackend"
+	"github.com/henderiw/apiserver-store/pkg/storebackend/internal/atomicfile"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/yaml"
 )
 
+// filename returns <root>/<group>_<resource>[_<namespace>]_<name>.yaml. Kubernetes names
+// cannot contain an underscore, so visitDir can split it again.
 func (r *file) filename(key storebackend.Key) string {
 	if key.Namespace != "" {
-		return fmt.Sprintf("%s_%s_%s_%s.yaml", r.objRootPath, r.grPrefix, key.Namespace, key.Name)
+		return filepath.Join(r.objRootPath, fmt.Sprintf("%s_%s_%s.yaml", r.grPrefix, key.Namespace, key.Name))
 	}
-	return fmt.Sprintf("%s_%s_%s_%s.yaml", r.objRootPath, r.grPrefix, r.resource, key.Name)
+	return filepath.Join(r.objRootPath, fmt.Sprintf("%s_%s.yaml", r.grPrefix, key.Name))
 }
 
 func (r *file) readFile(_ context.Context, key storebackend.Key) (runtime.Unstructured, error) {
 	//log := log.FromContext(ctx)
 	var obj runtime.Unstructured
 	content, err := os.ReadFile(filepath.Clean(r.filename(key)))
+	if errors.Is(err, os.ErrNotExist) {
+		return obj, &storebackend.StorageError{Code: storebackend.ErrNotFound, Key: key.String(), Cause: err}
+	}
 	if err != nil {
 		return obj, err
 	}
@@ -61,15 +68,18 @@ func (r *file) writeFile(_ context.Context, key storebackend.Key, obj runtime.Un
 	if err := ensureDir(filepath.Dir(r.filename(key))); err != nil {
 		return err
 	}
-	return os.WriteFile(r.filename(key), b, 0644)
+	return atomicfile.Write(r.filename(key), b, 0644)
 }
 
-func (r *file) deleteFile(_ context.Context, key storebackend.Key) error {
-	return os.Remove(r.filename(key))
+type entry struct {
+	key storebackend.Key
+	obj runtime.Unstructured
 }
 
-func (r *file) visitDir(ctx context.Context, visitorFunc func(ctx context.Context, key storebackend.Key, obj runtime.Unstructured)) error {
-	return filepath.Walk(r.objRootPath, func(path string, info os.FileInfo, err error) error {
+// visitDir reads all entries. The lock must be held.
+func (r *file) visitDir(ctx context.Context) ([]entry, error) {
+	var entries []entry
+	err := filepath.Walk(r.objRootPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -81,14 +91,14 @@ func (r *file) visitDir(ctx context.Context, visitorFunc func(ctx context.Contex
 			return nil
 		}
 		// skip if the group resource prefix does not match
-		if !strings.HasPrefix(info.Name(), r.grPrefix) {
+		if !strings.HasPrefix(info.Name(), r.grPrefix+"_") {
 			return nil
 		}
 		// this is a yaml file by now
 		// next step is find the key (namespace and name)
 		name := filepath.Base(path)
 		name = strings.TrimSuffix(name, ".yaml")
-		name = strings.TrimPrefix(name, r.grPrefix)
+		name = strings.TrimPrefix(name, r.grPrefix+"_")
 		namespace := ""
 		parts := strings.Split(name, "_")
 		if len(parts) > 1 {
@@ -105,12 +115,10 @@ func (r *file) visitDir(ctx context.Context, visitorFunc func(ctx context.Contex
 		if err != nil {
 			return err
 		}
-		if visitorFunc != nil {
-			visitorFunc(ctx, key, newObj)
-		}
-
+		entries = append(entries, entry{key: key, obj: newObj})
 		return nil
 	})
+	return entries, err
 }
 
 func exists(filepath string) bool {

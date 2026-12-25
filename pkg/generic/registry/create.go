@@ -22,7 +22,10 @@ func (r *Store) Create(ctx context.Context, obj runtime.Object, createValidation
 	log.Debug("create")
 
 	if r.CreateStrategy == nil {
-		return nil, apierrors.NewMethodNotSupported(r.DefaultQualifiedResource, "creaate")
+		return nil, apierrors.NewMethodNotSupported(r.DefaultQualifiedResource, "create")
+	}
+	if options == nil {
+		options = &metav1.CreateOptions{}
 	}
 	if err := r.CreateStrategy.BeginCreate(ctx); err != nil {
 		return nil, err
@@ -52,16 +55,6 @@ func (r *Store) Create(ctx context.Context, obj runtime.Object, createValidation
 			return nil, err
 		}
 	}
-	recursion := false
-	if len(options.DryRun) == 1 && options.DryRun[0] == "recursion" {
-		recursion = true
-		options.DryRun = []string{}
-	}
-
-	obj, err := r.CreateStrategy.InvokeCreate(ctx, obj, recursion)
-	if err != nil {
-		return nil, err
-	}
 
 	name, err := r.ObjectNameFunc(obj)
 	if err != nil {
@@ -71,11 +64,28 @@ func (r *Store) Create(ctx context.Context, obj runtime.Object, createValidation
 	if err != nil {
 		return nil, err
 	}
-	//qualifiedResource := r.qualifiedResourceFromContext(ctx)
+	qualifiedResource := r.qualifiedResourceFromContext(ctx)
+
+	// Report an existing object before anything is invoked for it. The storage still has
+	// to reject duplicates, because this check does not cover concurrent creates.
+	if _, err := r.GetStrategy.Get(ctx, key); err == nil {
+		return nil, apierrors.NewAlreadyExists(qualifiedResource, name)
+	}
+
+	recursion := false
+	if len(options.DryRun) == 1 && options.DryRun[0] == "recursion" {
+		recursion = true
+		options.DryRun = []string{}
+	}
+
+	obj, err = r.CreateStrategy.InvokeCreate(ctx, obj, recursion)
+	if err != nil {
+		return nil, err
+	}
+
 	obj, err = r.CreateStrategy.Create(ctx, key, obj, isDryRun(options.DryRun))
 	if err != nil {
-		// TODO see if we need to return more errors
-		return nil, apierrors.NewInternalError(err)
+		return nil, toAPIError(err, qualifiedResource, name)
 	}
 
 	// The operation has succeeded.

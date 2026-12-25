@@ -2,7 +2,6 @@ package registry
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
-	"k8s.io/apiserver/pkg/storage"
 )
 
 // Delete removes the item from storage.
@@ -29,6 +27,13 @@ func (r *Store) Delete(ctx context.Context, name string, deleteValidation rest.V
 	log := log.FromContext(ctx).With("name", name)
 	log.Debug("delete")
 
+	if r.DeleteStrategy == nil {
+		return nil, false, apierrors.NewMethodNotSupported(r.DefaultQualifiedResource, "delete")
+	}
+	// support older consumers of delete by treating "nil" as delete immediately
+	if options == nil {
+		options = metav1.NewDeleteOptions(0)
+	}
 	if err := r.DeleteStrategy.BeginDelete(ctx); err != nil {
 		return nil, false, err
 	}
@@ -47,10 +52,22 @@ func (r *Store) Delete(ctx context.Context, name string, deleteValidation rest.V
 
 	obj, err := r.GetStrategy.Get(ctx, key)
 	if err != nil {
-		return nil, false, apierrors.NewNotFound(qualifiedResource, name)
+		return nil, false, toAPIError(err, qualifiedResource, name)
 	}
+	// the storage can return the stored object itself, which must not be changed
+	obj = obj.DeepCopyObject()
 
 	log.Debug("delete after get", "obj", obj)
+
+	// Reject the request before anything is invoked for the deletion.
+	if err := checkPreconditions(qualifiedResource, obj, options.Preconditions); err != nil {
+		return nil, false, err
+	}
+	if deleteValidation != nil {
+		if err := deleteValidation(ctx, obj.DeepCopyObject()); err != nil {
+			return nil, false, err
+		}
+	}
 
 	recursion := false
 	if len(options.DryRun) == 1 && options.DryRun[0] == "recursion" {
@@ -62,15 +79,9 @@ func (r *Store) Delete(ctx context.Context, name string, deleteValidation rest.V
 		return nil, false, err
 	}
 
-	// support older consumers of delete by treating "nil" as delete immediately
-	if options == nil {
-		options = metav1.NewDeleteOptions(0)
-	}
-	var preconditions storage.Preconditions
-	if options.Preconditions != nil {
-		preconditions.UID = options.Preconditions.UID
-		preconditions.ResourceVersion = options.Preconditions.ResourceVersion
-	}
+	// BeforeDelete changes obj, and updateForGracefulDeletionAndFinalizers has to start
+	// from the current state again.
+	current := obj.DeepCopyObject()
 	graceful, pendingGraceful, err := rest.BeforeDelete(r.DeleteStrategy, ctx, obj, options)
 	if err != nil {
 		return nil, false, err
@@ -98,22 +109,41 @@ func (r *Store) Delete(ctx context.Context, name string, deleteValidation rest.V
 	shouldUpdateFinalizers, _ := deletionFinalizersForGarbageCollection(ctx, r, accessor, options)
 	// TODO: remove the check, because we support no-op updates now.
 	if graceful || pendingFinalizers || shouldUpdateFinalizers {
-		deleteImmediately, out, err = r.updateForGracefulDeletionAndFinalizers(ctx, name, key, options, preconditions, deleteValidation, obj)
+		deleteImmediately, out, err = r.updateForGracefulDeletionAndFinalizers(ctx, name, key, options, current)
 	}
 
 	log.Debug("delete", "deleteImmediately", deleteImmediately, "error", err)
-	// !deleteImmediately covers all cases where err != nil. We keep both to be future-proof.
-	if !deleteImmediately || err != nil {
-		return out, false, err
+	if err != nil {
+		return nil, false, toAPIError(err, qualifiedResource, name)
+	}
+	if !deleteImmediately {
+		return out, false, nil
 	}
 
-	obj, derr := r.DeleteStrategy.Delete(ctx, key, obj, isDryRun(options.DryRun))
-	if derr != nil {
-		obj, err = r.finalizeDelete(ctx, obj, true, options)
-		return obj, false, apierrors.NewInternalError(errors.Join(derr, err))
+	obj, err = r.DeleteStrategy.Delete(ctx, key, obj, isDryRun(options.DryRun))
+	if err != nil {
+		return nil, false, toAPIError(err, qualifiedResource, name)
 	}
 	obj, err = r.finalizeDelete(ctx, obj, true, options)
 	return obj, true, err
+}
+
+// checkPreconditions returns a conflict if obj is not the object the client wants to delete.
+func checkPreconditions(gr schema.GroupResource, obj runtime.Object, preconditions *metav1.Preconditions) error {
+	if preconditions == nil {
+		return nil
+	}
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		return apierrors.NewInternalError(err)
+	}
+	if uid := preconditions.UID; uid != nil && *uid != accessor.GetUID() {
+		return apierrors.NewConflict(gr, accessor.GetName(), fmt.Errorf("the UID in the precondition (%s) does not match the UID in record (%s). The object might have been deleted and then recreated", *uid, accessor.GetUID()))
+	}
+	if rv := preconditions.ResourceVersion; rv != nil && *rv != accessor.GetResourceVersion() {
+		return apierrors.NewConflict(gr, accessor.GetName(), fmt.Errorf("the ResourceVersion in the precondition (%s) does not match the ResourceVersion in record (%s). The object might have been modified", *rv, accessor.GetResourceVersion()))
+	}
+	return nil
 }
 
 // qualifiedResourceFromContext attempts to retrieve a GroupResource from the context's request info.
@@ -290,16 +320,12 @@ func shouldDeleteDependents(ctx context.Context, e *Store, accessor metav1.Objec
 //  4. an error
 //
 // graceful period is only useful for pods
-func (r *Store) updateForGracefulDeletionAndFinalizers(ctx context.Context, _ string, key types.NamespacedName, options *metav1.DeleteOptions, _ storage.Preconditions, deleteValidation rest.ValidateObjectFunc, obj runtime.Object) (deleteImmediately bool, out runtime.Object, err error) {
+func (r *Store) updateForGracefulDeletionAndFinalizers(ctx context.Context, _ string, key types.NamespacedName, options *metav1.DeleteOptions, obj runtime.Object) (deleteImmediately bool, out runtime.Object, err error) {
 	log := log.FromContext(ctx)
 	lastGraceful := int64(0)
 	var pendingFinalizers bool
 
-	if deleteValidation != nil {
-		if err := deleteValidation(ctx, obj); err != nil {
-			return false, obj, err
-		}
-	}
+	old := obj.DeepCopyObject()
 
 	graceful, pendingGraceful, err := rest.BeforeDelete(r.DeleteStrategy, ctx, obj, options)
 	if err != nil {
@@ -310,8 +336,6 @@ func (r *Store) updateForGracefulDeletionAndFinalizers(ctx context.Context, _ st
 		out, err = r.finalizeDelete(ctx, obj, true, options)
 		return false, out, err
 	}
-
-	old := obj.DeepCopyObject()
 
 	// Add/remove the orphan finalizer as the options dictates.
 	// Note that this occurs after checking pendingGraceufl, so

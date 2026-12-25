@@ -29,6 +29,9 @@ func (r *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 	log := log.FromContext(ctx)
 	log.Debug("update", "name", name, "objInfo", objInfo, "forceAllowCreate", forceAllowCreate, "options", options)
 
+	if options == nil {
+		options = &metav1.UpdateOptions{}
+	}
 	if err := r.UpdateStrategy.BeginUpdate(ctx); err != nil {
 		return nil, false, err
 	}
@@ -46,11 +49,20 @@ func (r *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 
 	existing, err := r.GetStrategy.Get(ctx, key)
 	if err != nil {
+		// Only a missing object may be created: any other error could hide an existing one.
+		if !isNotFound(err) {
+			return nil, false, toAPIError(err, qualifiedResource, name)
+		}
 		log.Debug("update allowcreate", "allow create", r.UpdateStrategy.AllowCreateOnUpdate(), "forceAllowCreate", forceAllowCreate)
-		if !r.UpdateStrategy.AllowCreateOnUpdate() && !forceAllowCreate {
+		if r.CreateStrategy == nil || (!r.UpdateStrategy.AllowCreateOnUpdate() && !forceAllowCreate) {
 			return nil, creating, apierrors.NewNotFound(qualifiedResource, name)
 		}
 		creating = true
+		// field management needs an object, also when there is no existing one
+		existing = r.NewFunc()
+	} else {
+		// the storage can return the stored object itself, which must not be changed
+		existing = existing.DeepCopyObject()
 	}
 
 	obj, err := objInfo.UpdatedObject(ctx, existing)
@@ -72,6 +84,20 @@ func (r *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 		return obj, creating, nil
 	}
 
+	newaccessor, err := meta.Accessor(obj)
+	if err != nil {
+		return nil, creating, err
+	}
+
+	oldaccessor, err := meta.Accessor(existing)
+	if err != nil {
+		return nil, creating, err
+	}
+
+	if newaccessor.GetResourceVersion() == "" && r.UpdateStrategy.AllowUnconditionalUpdate() {
+		newaccessor.SetResourceVersion(oldaccessor.GetResourceVersion())
+	}
+
 	if err := reststore.BeforeUpdate(r.UpdateStrategy, ctx, obj, existing); err != nil {
 		return nil, creating, err
 	}
@@ -83,23 +109,14 @@ func (r *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 		}
 	}
 
-	newaccessor, err := meta.Accessor(obj)
-	if err != nil {
-		return nil, creating, err
-	}
-
-	oldaccessor, err := meta.Accessor(existing)
-	if err != nil {
-		return nil, creating, err
-	}
-
 	if newaccessor.GetResourceVersion() != oldaccessor.GetResourceVersion() {
 		return nil, false, apierrors.NewConflict(r.DefaultQualifiedResource, oldaccessor.GetName(), errors.New(OptimisticLockErrorMsg))
 	}
-	if oldaccessor.GetDeletionTimestamp() != nil && len(newaccessor.GetFinalizers()) == 0 {
+	// stores for subresources have no DeleteStrategy
+	if r.DeleteStrategy != nil && oldaccessor.GetDeletionTimestamp() != nil && len(newaccessor.GetFinalizers()) == 0 {
 		obj, err := r.DeleteStrategy.Delete(ctx, key, obj, isDryRun(options.DryRun))
 		if err != nil {
-			return nil, false, apierrors.NewInternalError(err)
+			return nil, false, toAPIError(err, qualifiedResource, name)
 		}
 		// deleted
 		return obj, false, nil
@@ -117,8 +134,7 @@ func (r *Store) Update(ctx context.Context, name string, objInfo rest.UpdatedObj
 
 	obj, err = r.UpdateStrategy.Update(ctx, key, obj, existing, isDryRun(options.DryRun))
 	if err != nil {
-		// TODO see if we need to return more errors
-		return obj, creating, apierrors.NewInternalError(err)
+		return nil, creating, toAPIError(err, qualifiedResource, name)
 	}
 
 	// The operation has succeeded.

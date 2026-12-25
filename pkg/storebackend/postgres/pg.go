@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"reflect"
 
@@ -121,34 +120,12 @@ func (r *PostgresDB[T1]) Create(ctx context.Context, key storebackend.Key, obj T
 	if err := r.cfg.Codec.Encode(runtimeObj, buf); err != nil {
 		return err
 	}
-	err = r.pgdb.insertEntry(key, buf.Bytes())
-	if err != nil {
-		if errors.Is(err, errUnique_key_voilation) {
-			return fmt.Errorf("AlreadyExists")
-		}
-	}
-
-	return nil
+	return r.pgdb.insertEntry(key, buf.Bytes())
 }
 
-// Apply data with the given key in the storage
+// Apply creates or replaces the data with the given key in the storage
 func (r *PostgresDB[T1]) Apply(ctx context.Context, key storebackend.Key, obj T1) error {
-	runtimeObj, err := convert(obj)
-	if err != nil {
-		return err
-	}
-	buf := new(bytes.Buffer)
-	if err := r.cfg.Codec.Encode(runtimeObj, buf); err != nil {
-		return err
-	}
-	err = r.pgdb.insertEntry(key, buf.Bytes())
-	if err != nil {
-		if errors.Is(err, errUnique_key_voilation) {
-			return fmt.Errorf("AlreadyExists")
-		}
-	}
-
-	return nil
+	return r.Update(ctx, key, obj)
 }
 
 // Update data with the given key in the storage
@@ -171,134 +148,95 @@ func (r *PostgresDB[T1]) Update(ctx context.Context, key storebackend.Key, obj T
 	return nil
 }
 
-// Update data in a concurrent way through a function
+// UpdateWithFn updates all entries in one transaction. The rows are locked until all of
+// them are updated, so updateFunc must not use the store.
 func (r *PostgresDB[T1]) UpdateWithFn(ctx context.Context, updateFunc func(ctx context.Context, key storebackend.Key, obj T1) T1) error {
-	tx, err := r.pgdb.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: false})
-	if err != nil {
-		return fmt.Errorf("error starting transaction. %v", err)
+	if updateFunc == nil {
+		return nil
 	}
-
-	defer func() {
-		if err != nil {
-			tx.Rollback()
-		}
-	}()
-
-	rows, err := r.pgdb.retrieveDataList(nil)
-	if err != nil {
-		return err
-	}
-
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		var namespace string
-		var b []byte
-		if err := rows.Scan(&namespace, &name, &b); err != nil {
-			return fmt.Errorf("unable to fetch resource list, failed to scan row: %v", err)
-		}
-
-		newObj := r.cfg.NewFunc()
-		decodeObj, _, err := r.cfg.Codec.Decode(b, nil, newObj)
+	return r.inTx(ctx, func(tx *sql.Tx) error {
+		// The rows have to be read completely before the connection can be used for updates.
+		entries, err := r.pgdb.lockDataList(ctx, tx)
 		if err != nil {
 			return err
 		}
-
-		obj, ok := decodeObj.(T1)
-		if !ok {
-			return fmt.Errorf("unexpected object, got: %s", reflect.TypeOf(decodeObj).Name())
-		}
-
-		if updateFunc != nil {
-			key := storebackend.Key{
-				NamespacedName: types.NamespacedName{
-					Namespace: namespace,
-					Name:      name,
-				},
-			}
-			newObj := updateFunc(ctx, key, obj)
-			runtimeObj, err := convert(newObj)
+		for _, e := range entries {
+			obj, err := r.decode(e.data)
 			if err != nil {
 				return err
 			}
-
-			buf := new(bytes.Buffer)
-			if err := r.cfg.Codec.Encode(runtimeObj, buf); err != nil {
-				return err
-			}
-
-			err = r.pgdb.updateOnConflict(key, buf.Bytes(), tx) // done in the same transaction
+			b, err := r.encode(updateFunc(ctx, e.key, obj))
 			if err != nil {
 				return err
 			}
+			if err := r.pgdb.updateOnConflict(e.key, b, tx); err != nil {
+				return err
+			}
 		}
-
-	}
-
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	err = tx.Commit()
-	if err != nil {
-		return err
-	}
-
-	return nil
+		return nil
+	})
 }
 
-// Update data in a concurrent way through a function
+// UpdateWithKeyFn atomically updates an existing entry. The row is locked while
+// updateFunc runs, so updateFunc must not use the store.
 func (r *PostgresDB[T1]) UpdateWithKeyFn(ctx context.Context, key storebackend.Key, updateFunc func(ctx context.Context, obj T1) T1) error {
+	return r.inTx(ctx, func(tx *sql.Tx) error {
+		data, err := r.pgdb.lockData(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		if updateFunc == nil {
+			return nil
+		}
+		obj, err := r.decode(data)
+		if err != nil {
+			return err
+		}
+		b, err := r.encode(updateFunc(ctx, obj))
+		if err != nil {
+			return err
+		}
+		return r.pgdb.updateOnConflict(key, b, tx)
+	})
+}
+
+// inTx runs fn in a transaction, and rolls it back when fn fails or panics.
+func (r *PostgresDB[T1]) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	tx, err := r.pgdb.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: false})
 	if err != nil {
-		return fmt.Errorf("error starting transaction. %v", err)
+		return fmt.Errorf("error starting transaction: %w", err)
 	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
-	defer func() {
-		if err != nil {
-			tx.Rollback()
-		}
-	}()
-
-	b, err := r.pgdb.retrieveData(key, nil)
-	if err != nil {
+	if err := fn(tx); err != nil {
 		return err
 	}
+	return tx.Commit()
+}
 
-	newObj := r.cfg.NewFunc()
-	decodeObj, _, err := r.cfg.Codec.Decode(b, nil, newObj)
+func (r *PostgresDB[T1]) decode(b []byte) (T1, error) {
+	var obj T1
+	decodeObj, _, err := r.cfg.Codec.Decode(b, nil, r.cfg.NewFunc())
 	if err != nil {
-		return err
+		return obj, err
 	}
 	obj, ok := decodeObj.(T1)
 	if !ok {
-		return fmt.Errorf("unexpected object, got: %s", reflect.TypeOf(decodeObj).Name())
+		return obj, fmt.Errorf("unexpected object, got: %T", decodeObj)
 	}
+	return obj, nil
+}
 
-	if updateFunc != nil {
-		newObj := updateFunc(ctx, obj)
-		runtimeObj, err := convert(newObj)
-		if err != nil {
-			return err
-		}
-
-		buf := new(bytes.Buffer)
-		if err := r.cfg.Codec.Encode(runtimeObj, buf); err != nil {
-			return err
-		}
-
-		err = r.pgdb.updateOnConflict(key, buf.Bytes(), tx)
-		if err != nil {
-			return err
-		}
-	}
-
-	err = tx.Commit()
+func (r *PostgresDB[T1]) encode(obj T1) ([]byte, error) {
+	runtimeObj, err := convert(obj)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	return nil
+	buf := new(bytes.Buffer)
+	if err := r.cfg.Codec.Encode(runtimeObj, buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // Delete deletes data and key from the storage
